@@ -42,27 +42,26 @@ ALLOWED_USER_IDS = {
     if value.strip().isdigit()
 }
 
-# 🔊 فلتر الصوت (نفس السكربت الأول - نبرة رقيقة/صغيرة)
+# 🔊 فلتر الصوت (نبرة أرق وأعلى - تم زيادة الرفع)
 VOICE_FILTERS = os.getenv(
     "VOICE_FILTERS",
-    "asetrate=44100*1.18,"
+    "asetrate=44100*1.35,"         # زيادة الرفع من 1.18 إلى 1.35 (صوت أرق بكثير)
     "aresample=44100,"
-    "atempo=0.92,"
-    "highpass=f=120,"
-    "lowpass=f=12000,"
-    "equalizer=f=250:t=q:w=1:g=-4,"
-    "equalizer=f=3000:t=q:w=1:g=3,"
-    "treble=g=4"
+    "atempo=0.74,"                 # تعديل السرعة لتعويض الرفع (حتى لا يبدو سريعاً)
+    "highpass=f=180,"              # رفع عتبة الترددات المنخفضة (لإزالة الصوت الغليظ)
+    "lowpass=f=11000,"
+    "equalizer=f=300:t=q:w=1:g=-5," # تقليل الباس (الخشونة)
+    "equalizer=f=4000:t=q:w=1:g=4," # زيادة الوضوح
+    "treble=g=5"                   # زيادة اللمعان
 )
 
-# 🎨 فلتر الصورة (الطبقة الخريفية الشفافة بنسبة 15% - أخف قليلاً)
+# 🎨 فلتر الصورة (الطبقة الخريفية الشفافة بنسبة 15%)
 VIDEO_FILTER = os.getenv(
     "VIDEO_FILTER",
     "hue=h=-80:s=1.1,"
     "eq=brightness=0.02:contrast=1.05:saturation=1.1,"
     "scale=1280:720:force_original_aspect_ratio=decrease,"
     "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-    # هنا الشفافية @0.15 (أخف من السابق)
     "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.15:t=fill,"
     "format=yuv420p"
 )
