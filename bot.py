@@ -61,7 +61,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("moud_stream_bot")
 
-# إضافة حالة جديدة لاختيار الضبابية
 WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_LOGO, WAIT_BLUR, CONFIRM = range(5)
 active_streams: dict[int, dict] = {}
 
@@ -148,9 +147,8 @@ def is_bitrate_error(log_path: str) -> bool:
     except Exception:
         return False
 
-# دالة لتوليد فلتر الفيديو بناءً على نسبة الضبابية المختارة
+# دالة لتوليد فلتر الفيديو بناءً على نسبة الضبابية المختارة (تم جعلها أقوى)
 def get_video_filter(blur_level: str) -> str:
-    # الأساسيات: تدريج ألوان + مقاس + طبقة خريفية
     base_filter = (
         "hue=h='sin(n*0.1)*180':s=1.2,"
         "eq=brightness=0.03:contrast=1.1:saturation=1.15,"
@@ -162,19 +160,15 @@ def get_video_filter(blur_level: str) -> str:
     if blur_level == "none":
         blur_filter = ""
     elif blur_level == "light":
-        # ضبابية خفيفة جداً
-        blur_filter = "split[o][b];[b]boxblur=1.5:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.2,"
+        blur_filter = "boxblur=2:1,"       # ضبابية خفيفة (ملحوظة)
     elif blur_level == "medium":
-        # ضبابية متوسطة (الافتراضية سابقاً)
-        blur_filter = "split[o][b];[b]boxblur=2:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.4,"
+        blur_filter = "boxblur=5:2,"       # ضبابية متوسطة (واضحة جداً)
     elif blur_level == "strong":
-        # ضبابية قوية (تغبي الشاشة قليلاً)
-        blur_filter = "split[o][b];[b]boxblur=3:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.6,"
+        blur_filter = "boxblur=12:3,"      # ضبابية قوية (تغبي الشاشة تماماً)
     else:
         blur_filter = ""
 
     return f"{base_filter}{blur_filter}format=yuv420p"
-
 
 def build_ffmpeg_command(
     source: str,
@@ -206,7 +200,6 @@ def build_ffmpeg_command(
 
     if logo_path:
         cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
-        # تطبيق الفلاتر أولاً ثم إضافة الشعار
         cmd += [
             "-filter_complex",
             f"[0:v]{v_filter}[bg];"
@@ -363,7 +356,6 @@ async def skip_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ask_blur_level(update.effective_message, context)
     return WAIT_BLUR
 
-# طلب اختيار مستوى الضبابية
 async def ask_blur_level(message, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("بدون ضبابية (واضح جداً)", callback_data="blur_none")],
@@ -376,7 +368,6 @@ async def ask_blur_level(message, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=keyboard,
     )
 
-# استقبال اختيار الضبابية والانتقال للتأكيد
 async def receive_blur_level(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
