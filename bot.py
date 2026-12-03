@@ -42,32 +42,17 @@ ALLOWED_USER_IDS = {
     if value.strip().isdigit()
 }
 
-# 🔊 فلتر الصوت (نبرة أرق وأعلى - تم زيادة الرفع)
+# 🔊 فلتر الصوت (نبرة أرق وأعلى)
 VOICE_FILTERS = os.getenv(
     "VOICE_FILTERS",
-    "asetrate=44100*1.35,"         # زيادة الرفع إلى 1.35 (صوت أرق بكثير)
+    "asetrate=44100*1.35,"
     "aresample=44100,"
-    "atempo=0.74,"                 # تعديل السرعة لتعويض الرفع
-    "highpass=f=180,"              # إزالة الصوت الغليظ
+    "atempo=0.74,"
+    "highpass=f=180,"
     "lowpass=f=11000,"
-    "equalizer=f=300:t=q:w=1:g=-5," # تقليل الباس (الخشونة)
-    "equalizer=f=4000:t=q:w=1:g=4," # زيادة الوضوح
-    "treble=g=5"                   # زيادة اللمعان
-)
-
-# 🎨 فلتر الصورة: تدريج وتغيير الألوان تلقائياً (لمنع الحظر)
-VIDEO_FILTER = os.getenv(
-    "VIDEO_FILTER",
-    # 1. تغيير اللون ديناميكياً بناءً على الوقت (n يمثل الوقت بالثواني)
-    "hue=h='sin(n*0.1)*180':s=1.2,"
-    # 2. تعديل الإضاءة والتباين للتغطية على البصمة
-    "eq=brightness=0.03:contrast=1.1:saturation=1.15,"
-    # 3. توحيد المقاس
-    "scale=1280:720:force_original_aspect_ratio=decrease,"
-    "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-    # 4. إضافة طبقة لون شفافة خريفية خفيفة
-    "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.12:t=fill,"
-    "format=yuv420p"
+    "equalizer=f=300:t=q:w=1:g=-5,"
+    "equalizer=f=4000:t=q:w=1:g=4,"
+    "treble=g=5"
 )
 
 logging.basicConfig(
@@ -76,7 +61,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("moud_stream_bot")
 
-WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_LOGO, CONFIRM = range(4)
+# إضافة حالة جديدة لاختيار الضبابية
+WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_LOGO, WAIT_BLUR, CONFIRM = range(5)
 active_streams: dict[int, dict] = {}
 
 ALLOWED_SCHEMES = {
@@ -162,11 +148,40 @@ def is_bitrate_error(log_path: str) -> bool:
     except Exception:
         return False
 
+# دالة لتوليد فلتر الفيديو بناءً على نسبة الضبابية المختارة
+def get_video_filter(blur_level: str) -> str:
+    # الأساسيات: تدريج ألوان + مقاس + طبقة خريفية
+    base_filter = (
+        "hue=h='sin(n*0.1)*180':s=1.2,"
+        "eq=brightness=0.03:contrast=1.1:saturation=1.15,"
+        "scale=1280:720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+        "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.12:t=fill,"
+    )
+    
+    if blur_level == "none":
+        blur_filter = ""
+    elif blur_level == "light":
+        # ضبابية خفيفة جداً
+        blur_filter = "split[o][b];[b]boxblur=1.5:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.2,"
+    elif blur_level == "medium":
+        # ضبابية متوسطة (الافتراضية سابقاً)
+        blur_filter = "split[o][b];[b]boxblur=2:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.4,"
+    elif blur_level == "strong":
+        # ضبابية قوية (تغبي الشاشة قليلاً)
+        blur_filter = "split[o][b];[b]boxblur=3:1[bl];[o][bl]blend=all_mode=normal:all_opacity=0.6,"
+    else:
+        blur_filter = ""
+
+    return f"{base_filter}{blur_filter}format=yuv420p"
+
+
 def build_ffmpeg_command(
     source: str,
     target: str,
     logo_path: str | None,
     video_bitrate: str | None = None,
+    blur_level: str = "medium",
 ) -> list[str]:
     vbitrate = video_bitrate or VIDEO_BITRATE
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning"]
@@ -186,20 +201,22 @@ def build_ffmpeg_command(
         cmd += ["-re"]
 
     cmd += ["-i", source]
+    
+    v_filter = get_video_filter(blur_level)
 
     if logo_path:
         cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
-        # تطبيق الألوان الديناميكية أولاً ثم إضافة الشعار
+        # تطبيق الفلاتر أولاً ثم إضافة الشعار
         cmd += [
             "-filter_complex",
-            f"[0:v]{VIDEO_FILTER}[bg];"
+            f"[0:v]{v_filter}[bg];"
             f"[1:v]scale={LOGO_WIDTH}:-1[logo];"
             f"[bg][logo]overlay=W-w-24:24:format=auto[v]",
             "-map", "[v]",
             "-map", "0:a:0?",
         ]
     else:
-        cmd += ["-vf", VIDEO_FILTER, "-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += ["-vf", v_filter, "-map", "0:v:0", "-map", "0:a:0?"]
 
     cmd += [
         "-c:v", "libx264",
@@ -227,12 +244,13 @@ def start_ffmpeg(
     logo_path: str | None,
     log_path: str,
     video_bitrate: str | None = None,
+    blur_level: str = "medium",
 ):
-    cmd = build_ffmpeg_command(source, target, logo_path, video_bitrate)
+    cmd = build_ffmpeg_command(source, target, logo_path, video_bitrate, blur_level)
     with open(log_path, "a", encoding="utf-8", errors="replace") as log_file:
         log_file.write(
             f"\n\n===== {datetime.now().isoformat()} | "
-            f"SOURCE: {source} | BITRATE: {video_bitrate or VIDEO_BITRATE} =====\n"
+            f"SOURCE: {source} | BITRATE: {video_bitrate or VIDEO_BITRATE} | BLUR: {blur_level} =====\n"
         )
         log_file.flush()
         return subprocess.Popen(
@@ -331,8 +349,8 @@ async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         os.close(fd)
         await telegram_file.download_to_drive(custom_path=logo_path)
         context.user_data["logo_path"] = logo_path
-        await show_confirmation(message, context)
-        return CONFIRM
+        await ask_blur_level(message, context)
+        return WAIT_BLUR
     except Exception:
         logger.exception("Logo download failed")
         await message.reply_text(
@@ -342,13 +360,49 @@ async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def skip_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["logo_path"] = None
-    await show_confirmation(update.effective_message, context)
+    await ask_blur_level(update.effective_message, context)
+    return WAIT_BLUR
+
+# طلب اختيار مستوى الضبابية
+async def ask_blur_level(message, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("بدون ضبابية (واضح جداً)", callback_data="blur_none")],
+        [InlineKeyboardButton("خفيفة (تغيير بسيط)", callback_data="blur_light")],
+        [InlineKeyboardButton("متوسطة (موصى بها)", callback_data="blur_medium")],
+        [InlineKeyboardButton("قوية (تعتيم خفيف)", callback_data="blur_strong")],
+    ])
+    await message.reply_text(
+        "🌫️ اختر مستوى الضبابية (Soft Glow) الذي تريده للشاشة:",
+        reply_markup=keyboard,
+    )
+
+# استقبال اختيار الضبابية والانتقال للتأكيد
+async def receive_blur_level(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    blur_level = query.data.replace("blur_", "")
+    context.user_data["blur_level"] = blur_level
+    
+    blur_names = {
+        "none": "بدون ضبابية",
+        "light": "خفيفة",
+        "medium": "متوسطة",
+        "strong": "قوية"
+    }
+    
+    await query.edit_message_text(f"✅ تم اختيار: {blur_names.get(blur_level, blur_level)}")
+    await show_confirmation(query.message, context)
     return CONFIRM
 
 async def show_confirmation(message, context: ContextTypes.DEFAULT_TYPE):
     sources = context.user_data["sources"]
     key = context.user_data["stream_key"]
     logo = "نعم" if context.user_data.get("logo_path") else "لا"
+    blur_level = context.user_data.get("blur_level", "medium")
+    blur_names = {"none": "بدون", "light": "خفيفة", "medium": "متوسطة", "strong": "قوية"}
+    blur_text = blur_names.get(blur_level, blur_level)
+    
     source_lines = [
         f"{index}. {detect_format(source)} — {source[:85]}"
         for index, source in enumerate(sources, 1)
@@ -361,7 +415,8 @@ async def show_confirmation(message, context: ContextTypes.DEFAULT_TYPE):
         "📋 تأكيد إعداد البث\n\n"
         f"🔑 المفتاح: {key[:5]}…{key[-4:]}\n"
         f"📡 عدد المصادر: {len(sources)}\n"
-        f"🖼️ إضافة شعار: {logo}\n\n"
+        f"🖼️ إضافة شعار: {logo}\n"
+        f"🌫️ مستوى الضبابية: {blur_text}\n\n"
         + "\n".join(source_lines)
         + "\n\nهل تريد بدء البث؟",
         reply_markup=keyboard,
@@ -392,6 +447,7 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sources = context.user_data["sources"]
     key = context.user_data["stream_key"]
     logo_path = context.user_data.get("logo_path")
+    blur_level = context.user_data.get("blur_level", "medium")
     target = f"rtmps://live-api-s.facebook.com:443/rtmp/{key}"
 
     log_fd, log_path = tempfile.mkstemp(prefix="moud_ffmpeg_", suffix=".log")
@@ -412,6 +468,7 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "chat_id": query.message.chat_id,
         "video_bitrate": VIDEO_BITRATE,
         "bitrate_retries": 0,
+        "blur_level": blur_level,
     }
     active_streams[user_id] = data
 
@@ -445,6 +502,7 @@ async def _watch_stream(user_id: int, data: dict, context: ContextTypes.DEFAULT_
                     data["logo_path"],
                     data["log"],
                     data["video_bitrate"],
+                    data["blur_level"],
                 )
                 data["proc"] = proc
                 logger.info(
@@ -569,6 +627,9 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else "🟠 انتظار إعادة المحاولة / تبديل المصدر"
     )
     source = data.get("current_source") or "لم يبدأ بعد"
+    blur_level = data.get("blur_level", "medium")
+    blur_names = {"none": "بدون", "light": "خفيفة", "medium": "متوسطة", "strong": "قوية"}
+    
     await update.effective_message.reply_text(
         "📡 حالة البث\n\n"
         f"{state}\n"
@@ -577,6 +638,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📚 المصدر: {data.get('source_index', 0) + 1}/{len(data['sources'])}\n"
         f"🎚 معدل الفيديو: {data.get('video_bitrate', VIDEO_BITRATE)}\n"
         f"📉 مرات خفض المعدل: {data.get('bitrate_retries', 0)}/{MAX_BITRATE_RETRIES}\n"
+        f"🌫️ الضبابية: {blur_names.get(blur_level, blur_level)}\n"
         f"🔗 الرابط: {source[:180]}\n"
         f"🖼️ الشعار: {'مفعّل' if data.get('logo_path') else 'غير مفعّل'}"
     )
@@ -616,6 +678,9 @@ def main():
             WAIT_LOGO: [
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_logo),
                 CommandHandler("skip_logo", skip_logo),
+            ],
+            WAIT_BLUR: [
+                CallbackQueryHandler(receive_blur_level, pattern="^blur_")
             ],
             CONFIRM: [
                 CallbackQueryHandler(
