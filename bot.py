@@ -45,24 +45,28 @@ ALLOWED_USER_IDS = {
 # 🔊 فلتر الصوت (نبرة أرق وأعلى - تم زيادة الرفع)
 VOICE_FILTERS = os.getenv(
     "VOICE_FILTERS",
-    "asetrate=44100*1.35,"         # زيادة الرفع من 1.18 إلى 1.35 (صوت أرق بكثير)
+    "asetrate=44100*1.35,"         # زيادة الرفع إلى 1.35 (صوت أرق بكثير)
     "aresample=44100,"
-    "atempo=0.74,"                 # تعديل السرعة لتعويض الرفع (حتى لا يبدو سريعاً)
-    "highpass=f=180,"              # رفع عتبة الترددات المنخفضة (لإزالة الصوت الغليظ)
+    "atempo=0.74,"                 # تعديل السرعة لتعويض الرفع
+    "highpass=f=180,"              # إزالة الصوت الغليظ
     "lowpass=f=11000,"
     "equalizer=f=300:t=q:w=1:g=-5," # تقليل الباس (الخشونة)
     "equalizer=f=4000:t=q:w=1:g=4," # زيادة الوضوح
     "treble=g=5"                   # زيادة اللمعان
 )
 
-# 🎨 فلتر الصورة (الطبقة الخريفية الشفافة بنسبة 15%)
+# 🎨 فلتر الصورة: تدريج وتغيير الألوان تلقائياً (لمنع الحظر)
 VIDEO_FILTER = os.getenv(
     "VIDEO_FILTER",
-    "hue=h=-80:s=1.1,"
-    "eq=brightness=0.02:contrast=1.05:saturation=1.1,"
+    # 1. تغيير اللون ديناميكياً بناءً على الوقت (n يمثل الوقت بالثواني)
+    "hue=h='sin(n*0.1)*180':s=1.2,"
+    # 2. تعديل الإضاءة والتباين للتغطية على البصمة
+    "eq=brightness=0.03:contrast=1.1:saturation=1.15,"
+    # 3. توحيد المقاس
     "scale=1280:720:force_original_aspect_ratio=decrease,"
     "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-    "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.15:t=fill,"
+    # 4. إضافة طبقة لون شفافة خريفية خفيفة
+    "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.12:t=fill,"
     "format=yuv420p"
 )
 
@@ -185,7 +189,7 @@ def build_ffmpeg_command(
 
     if logo_path:
         cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
-        # تطبيق الألوان أولاً ثم إضافة الشعار
+        # تطبيق الألوان الديناميكية أولاً ثم إضافة الشعار
         cmd += [
             "-filter_complex",
             f"[0:v]{VIDEO_FILTER}[bg];"
