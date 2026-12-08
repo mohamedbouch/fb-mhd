@@ -1,4 +1,5 @@
 
+
 import os
 import asyncio
 import logging
@@ -820,4 +821,971 @@ async def confirm(update, context):
         "stop_event": asyncio.Event(),
         "reconfigure_event": asyncio.Event(),
         "proc": None,
-        "retired_logo_pa
+        "retired_logo_paths": [],
+        "started": datetime.now(),
+        "sources": sources,
+        "source_headers": context.user_data.get(
+            "source_headers",
+            [{} for _ in sources],
+        ),
+        "source_index": 0,
+        "current_source": None,
+        "attempts": 0,
+        "logo_path": logo_path,
+        "settings": settings,
+        "target": target,
+        "log": log_path,
+        "chat_id": query.message.chat_id,
+    }
+
+    active_streams[user_id] = data
+
+    await query.edit_message_text(
+        "🚀 تم استلام الإعدادات وبدأ تشغيل البث.\n\n"
+        "استخدم /status لمعرفة الحالة.\n"
+        "استخدم /help لمعرفة أوامر التحكم."
+    )
+
+    data["watch_task"] = asyncio.create_task(
+        _watch_stream(user_id, data, context)
+    )
+
+    context.user_data.clear()
+
+    return ConversationHandler.END
+
+
+async def _watch_stream(user_id, data, context):
+    sources = data["sources"]
+
+    try:
+        while not data["stop_event"].is_set():
+
+            index = data["source_index"] % len(sources)
+
+            data["current_source"] = sources[index]
+            data["attempts"] += 1
+
+            proc = start_ffmpeg(
+                sources[index],
+                data["target"],
+                data.get("logo_path"),
+                data["log"],
+                data.get("settings", {}),
+                data.get(
+                    "source_headers",
+                    [{} for _ in sources],
+                )[index],
+            )
+
+            data["proc"] = proc
+
+            wait_task = asyncio.create_task(
+                asyncio.to_thread(proc.wait)
+            )
+
+            change_task = asyncio.create_task(
+                data["reconfigure_event"].wait()
+            )
+
+            stop_task = asyncio.create_task(
+                data["stop_event"].wait()
+            )
+
+            done, pending = await asyncio.wait(
+                {
+                    wait_task,
+                    change_task,
+                    stop_task,
+                },
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            changed = (
+                change_task in done
+                and data["reconfigure_event"].is_set()
+            )
+
+            stopping = (
+                stop_task in done
+                and data["stop_event"].is_set()
+            )
+
+            if changed or stopping:
+                if proc.poll() is None:
+                    proc.terminate()
+
+                    try:
+                        await asyncio.wait_for(
+                            wait_task,
+                            timeout=7,
+                        )
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await wait_task
+
+                code = proc.returncode
+
+            else:
+                code = await wait_task
+
+            for task in pending:
+                task.cancel()
+
+            data["proc"] = None
+
+            for old_logo in data.pop(
+                "retired_logo_paths", []
+            ):
+                cleanup_temp_file(old_logo)
+
+            if stopping:
+                break
+
+            if changed:
+                data["reconfigure_event"].clear()
+
+                await notify(
+                    context,
+                    data["chat_id"],
+                    "🔄 تم تطبيق التعديلات وإعادة اتصال FFmpeg. "
+                    "قد يحدث انقطاع قصير.",
+                )
+
+                continue
+
+            data["source_index"] = (
+                index + 1
+            ) % len(sources)
+
+            await notify(
+                context,
+                data["chat_id"],
+                f"⚠️ توقف المصدر (رمز {code}). "
+                f"الانتقال للمصدر "
+                f"{data['source_index'] + 1}/{len(sources)} "
+                f"بعد {RETRY_DELAY} ثوانٍ.",
+            )
+
+            try:
+                await asyncio.wait_for(
+                    data["stop_event"].wait(),
+                    timeout=RETRY_DELAY,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    except Exception:
+        logger.exception("Stream watcher failed")
+
+        await notify(
+            context,
+            data["chat_id"],
+            "❌ حدث خطأ في مراقبة البث. راجع سجلات Railway.",
+        )
+
+    finally:
+        proc = data.get("proc")
+
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                await asyncio.to_thread(proc.wait, 7)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        data["proc"] = None
+        data["running"] = False
+
+        cleanup_temp_file(data.get("logo_path"))
+
+        for old_logo in data.pop(
+            "retired_logo_paths", []
+        ):
+            cleanup_temp_file(old_logo)
+
+
+async def stop(update, context):
+    user_id = update.effective_user.id
+    data = active_streams.get(user_id)
+
+    if not data or not data.get("running"):
+        await update.message.reply_text(
+            "ℹ️ لا يوجد بث نشط."
+        )
+        return
+
+    data["stop_event"].set()
+
+    proc = data.get("proc")
+
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(proc.wait, 8),
+                    timeout=9,
+                )
+            except (subprocess.TimeoutExpired, asyncio.TimeoutError):
+                proc.kill()
+
+        except Exception:
+            logger.exception("Could not stop FFmpeg")
+
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    await update.message.reply_text(
+        "🛑 تم طلب إيقاف البث."
+    )
+
+
+async def switch_source(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        i = int(context.args[0]) - 1
+    except Exception:
+        await update.message.reply_text(
+            "استخدم /switch 2"
+        )
+        return
+
+    if not 0 <= i < len(d["sources"]):
+        await update.message.reply_text(
+            "رقم السيرفر غير صحيح."
+        )
+        return
+
+    d["source_index"] = i
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "🔄 تم طلب التبديل إلى المصدر."
+    )
+
+
+async def replace_source(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "استخدم /source 1 https://example.com/live.m3u8"
+        )
+        return
+
+    try:
+        i = int(context.args[0]) - 1
+    except ValueError:
+        await update.message.reply_text(
+            "رقم السيرفر غير صحيح."
+        )
+        return
+
+    url = context.args[1]
+
+    if not 0 <= i < len(d["sources"]) or not is_valid_url(url):
+        await update.message.reply_text(
+            "الرابط أو رقم السيرفر غير صالح."
+        )
+        return
+
+    d["sources"][i] = url
+    d["source_index"] = i
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "✅ تم تحديث الرابط. قد يحدث انقطاع قصير."
+    )
+
+
+async def change_source_headers(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    raw = (update.message.text or "").partition(" ")[2]
+    first, sep, rest = raw.partition("\n")
+
+    if not sep or not first.strip().isdigit() or not rest.strip():
+        await update.message.reply_text(
+            "أرسل الأمر هكذا:\n"
+            "/headers 1\n"
+            "User-Agent: Mozilla/5.0\n"
+            "Referer: https://example.com/"
+        )
+        return
+
+    index = int(first.strip()) - 1
+
+    if not 0 <= index < len(d["sources"]):
+        await update.message.reply_text(
+            "رقم السيرفر غير صحيح."
+        )
+        return
+
+    try:
+        d["source_headers"][index] = parse_headers(rest)
+    except ValueError as exc:
+        await update.message.reply_text(
+            f"❌ {exc}"
+        )
+        return
+
+    if index == d["source_index"]:
+        d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "✅ تم تحديث الهيدرات."
+    )
+
+
+async def set_logo_prompt(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    context.user_data["await_live_logo"] = True
+
+    await update.message.reply_text(
+        "أرسل صورة الشعار الجديدة PNG أو JPG."
+    )
+
+
+async def live_logo_upload(update, context):
+    if not context.user_data.get("await_live_logo"):
+        return
+
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        return
+
+    m = update.message
+
+    try:
+        if m.photo:
+            f = await m.photo[-1].get_file()
+            ext = ".jpg"
+
+        elif (
+            m.document
+            and (m.document.mime_type or "").lower()
+            in {"image/jpeg", "image/png"}
+        ):
+            f = await m.document.get_file()
+            ext = (
+                ".png"
+                if m.document.mime_type == "image/png"
+                else ".jpg"
+            )
+
+        else:
+            await m.reply_text(
+                "أرسل صورة PNG أو JPG."
+            )
+            return
+
+        fd, new = tempfile.mkstemp(
+            prefix="moud_live_logo_",
+            suffix=ext,
+        )
+        os.close(fd)
+
+        await f.download_to_drive(custom_path=new)
+
+        if d.get("logo_path"):
+            d.setdefault(
+                "retired_logo_paths", []
+            ).append(d["logo_path"])
+
+        d["logo_path"] = new
+        d["reconfigure_event"].set()
+
+        context.user_data.pop(
+            "await_live_logo", None
+        )
+
+        await m.reply_text(
+            "✅ تم استلام الشعار الجديد."
+        )
+
+    except Exception:
+        logger.exception("Live logo update failed")
+
+        await m.reply_text(
+            "تعذر تحديث الشعار."
+        )
+
+
+async def logo_off(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    if d.get("logo_path"):
+        d.setdefault(
+            "retired_logo_paths", []
+        ).append(d["logo_path"])
+
+    d["logo_path"] = None
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "تم طلب إزالة الشعار."
+    )
+
+
+async def logo_opacity(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        v = int(context.args[0])
+
+        if not 10 <= v <= 100:
+            raise ValueError
+
+    except Exception:
+        await update.message.reply_text(
+            "استخدم /logoopacity 75"
+        )
+        return
+
+    d["settings"]["logo_opacity"] = v / 100
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        f"تم ضبط الشفافية على {v}%."
+    )
+
+
+async def logo_width(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        v = int(context.args[0])
+
+        if not 40 <= v <= 500:
+            raise ValueError
+
+    except Exception:
+        await update.message.reply_text(
+            "استخدم /logowidth 150"
+        )
+        return
+
+    d["settings"]["logo_width"] = v
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        f"تم ضبط عرض الشعار على {v}px."
+    )
+
+
+async def logo_position(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    choices = {
+        "1": "top_right",
+        "2": "top_left",
+        "3": "bottom_right",
+        "4": "bottom_left",
+        "5": "center",
+    }
+
+    if not context.args or context.args[0] not in choices:
+        await update.message.reply_text(
+            "/logoposition 1 أعلى اليمين\n"
+            "2 أعلى اليسار\n"
+            "3 أسفل اليمين\n"
+            "4 أسفل اليسار\n"
+            "5 الوسط"
+        )
+        return
+
+    d["settings"]["logo_position"] = choices[
+        context.args[0]
+    ]
+
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "تم تغيير موضع الشعار."
+    )
+
+
+# ==========================================
+# تحريك الشعار أفقياً
+# ==========================================
+
+async def logo_x_command(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        value = int(context.args[0])
+
+        if not -MAX_LOGO_OFFSET <= value <= MAX_LOGO_OFFSET:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await update.message.reply_text(
+            "استخدم /logox 20 أو /logox -20\n"
+            "القيمة المسموحة من -2000 إلى 2000."
+        )
+        return
+
+    d["settings"]["logo_x"] = value
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        f"↔️ الإزاحة الأفقية: {value}px\n"
+        "الموجب = يمين، السالب = يسار.\n"
+        "سيتم تطبيق التعديل بعد إعادة الاتصال."
+    )
+
+
+# ==========================================
+# تحريك الشعار عمودياً
+# ==========================================
+
+async def logo_y_command(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        value = int(context.args[0])
+
+        if not -MAX_LOGO_OFFSET <= value <= MAX_LOGO_OFFSET:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await update.message.reply_text(
+            "استخدم /logoy 20 أو /logoy -20\n"
+            "القيمة المسموحة من -2000 إلى 2000."
+        )
+        return
+
+    d["settings"]["logo_y"] = value
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        f"↕️ الإزاحة العمودية: {value}px\n"
+        "الموجب = أسفل، السالب = أعلى.\n"
+        "سيتم تطبيق التعديل بعد إعادة الاتصال."
+    )
+
+
+# ==========================================
+# تحريك المحورين معاً
+# ==========================================
+
+async def logo_move_command(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    try:
+        x = int(context.args[0])
+        y = int(context.args[1])
+
+        if (
+            abs(x) > MAX_LOGO_OFFSET
+            or abs(y) > MAX_LOGO_OFFSET
+        ):
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await update.message.reply_text(
+            "استخدم:\n"
+            "/logomove 20 -10\n\n"
+            "القيمة الأولى X أفقياً.\n"
+            "القيمة الثانية Y عمودياً."
+        )
+        return
+
+    d["settings"]["logo_x"] = x
+    d["settings"]["logo_y"] = y
+
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        f"✅ تم ضبط موضع الشعار:\n"
+        f"X: {x}px\n"
+        f"Y: {y}px\n"
+        "سيتم تطبيق التعديل بعد إعادة الاتصال."
+    )
+
+
+# ==========================================
+# إعادة موضع الشعار
+# ==========================================
+
+async def logo_reset(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    d["settings"]["logo_x"] = 0
+    d["settings"]["logo_y"] = 0
+
+    d["reconfigure_event"].set()
+
+    await update.message.reply_text(
+        "🔄 تمت إعادة الشعار إلى موضعه الافتراضي."
+    )
+
+
+# ==========================================
+# معلومات موضع الشعار
+# ==========================================
+
+async def logo_info(update, context):
+    d = active_streams.get(update.effective_user.id)
+
+    if not d or not d.get("running"):
+        await update.message.reply_text(
+            "لا يوجد بث نشط."
+        )
+        return
+
+    s = d["settings"]
+
+    await update.message.reply_text(
+        "🖼️ إعدادات الشعار الحالية\n\n"
+        f"الموضع: {s.get('logo_position')}\n"
+        f"الإزاحة X: {s.get('logo_x', 0)}px\n"
+        f"الإزاحة Y: {s.get('logo_y', 0)}px\n"
+        f"العرض: {s.get('logo_width')}px\n"
+        f"الشفافية: {int(s.get('logo_opacity', 1) * 100)}%\n\n"
+        "استخدم /logox و /logoy للتحريك."
+    )
+
+
+async def help_command(update, context):
+    await update.message.reply_text(
+        "🎥 أوامر MOUDTV-BOT\n\n"
+        "📡 البث:\n"
+        "/stream إعداد بث\n"
+        "/status حالة البث\n"
+        "/stop إيقاف البث\n"
+        "/switch 2 تغيير المصدر\n"
+        "/source 1 URL تغيير رابط المصدر\n"
+        "/headers 1 تعديل الهيدرات\n\n"
+        "🖼️ الشعار:\n"
+        "/setlogo تغيير الشعار\n"
+        "/logooff إزالة الشعار\n"
+        "/logoopacity 70 الشفافية\n"
+        "/logowidth 150 الحجم\n"
+        "/logoposition 1 الموضع الأساسي\n\n"
+        "📍 تحريك الشعار:\n"
+        "/logox 20 يمين\n"
+        "/logox -20 يسار\n"
+        "/logoy 20 أسفل\n"
+        "/logoy -20 أعلى\n"
+        "/logomove 20 -10 تحريك المحورين\n"
+        "/logoreset إعادة الموضع\n"
+        "/logoinfo عرض الإحداثيات\n\n"
+        "/cancel إلغاء الإعداد"
+    )
+
+
+async def status(update, context):
+    user_id = update.effective_user.id
+    data = active_streams.get(user_id)
+
+    if not data or not data.get("running"):
+        await update.message.reply_text(
+            "📴 لا يوجد بث نشط حالياً."
+        )
+        return
+
+    elapsed = datetime.now() - data["started"]
+    mins, secs = divmod(
+        int(elapsed.total_seconds()), 60
+    )
+
+    proc = data.get("proc")
+
+    if proc and proc.poll() is None:
+        state = "🟢 FFmpeg يعمل"
+    else:
+        state = "🟠 انتظار إعادة المحاولة / التبديل"
+
+    source = data.get("current_source") or "لم يبدأ بعد"
+    source_number = data.get("source_index", 0) + 1
+    settings = data.get("settings", {})
+
+    await update.message.reply_text(
+        "📡 حالة البث\n\n"
+        f"{state}\n"
+        f"⏱ المدة: {mins}د {secs}ث\n"
+        f"🔁 عدد المحاولات: {data.get('attempts', 0)}\n"
+        f"📚 المصدر: {source_number}/{len(data['sources'])}\n"
+        f"🔗 الرابط: {source[:180]}\n"
+        f"🖼️ الشعار: {'مفعّل' if data.get('logo_path') else 'غير مفعّل'}\n"
+        f"↔️ X: {settings.get('logo_x', 0)}px\n"
+        f"↕️ Y: {settings.get('logo_y', 0)}px\n"
+        f"🌫 الشفافية: {int(settings.get('logo_opacity', LOGO_OPACITY) * 100)}%"
+    )
+
+
+async def cancel(update, context):
+    cleanup_temp_file(
+        context.user_data.get("logo_path")
+    )
+
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "❌ تم إلغاء الإعداد."
+    )
+
+    return ConversationHandler.END
+
+
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit(
+            "BOT_TOKEN غير موجود في متغيرات Railway!"
+        )
+
+    if not shutil.which("ffmpeg"):
+        logger.warning(
+            "FFmpeg is not installed."
+        )
+
+    app = Application.builder().token(
+        BOT_TOKEN
+    ).build()
+
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("stream", stream_start)
+        ],
+
+        states={
+            WAIT_STREAM_KEY: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_key,
+                )
+            ],
+
+            WAIT_SOURCES: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_sources,
+                )
+            ],
+
+            WAIT_SOURCE_HEADERS: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_source_headers,
+                ),
+                CommandHandler(
+                    "skip_headers",
+                    receive_source_headers,
+                ),
+            ],
+
+            WAIT_PERMISSION: [
+                CommandHandler(
+                    "authorized",
+                    confirm_authorized,
+                )
+            ],
+
+            WAIT_LOGO: [
+                MessageHandler(
+                    filters.PHOTO | filters.Document.IMAGE,
+                    receive_logo,
+                ),
+                CommandHandler(
+                    "skip_logo",
+                    skip_logo,
+                ),
+            ],
+
+            WAIT_LOGO_POSITION: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_logo_position,
+                )
+            ],
+
+            WAIT_LOGO_SIZE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_logo_size,
+                )
+            ],
+
+            WAIT_LOGO_OPACITY: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_logo_opacity,
+                )
+            ],
+
+            WAIT_BOTTOM_TEXT: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    receive_bottom_text,
+                ),
+                CommandHandler(
+                    "skip_text",
+                    skip_bottom_text,
+                ),
+            ],
+
+            CONFIRM: [
+                CallbackQueryHandler(
+                    confirm,
+                    pattern="^(start_stream|cancel_stream)$",
+                )
+            ],
+        },
+
+        fallbacks=[
+            CommandHandler("cancel", cancel)
+        ],
+
+        allow_reentry=True,
+    )
+
+    # الأوامر الأساسية
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stop", stop))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("switch", switch_source))
+    app.add_handler(CommandHandler("source", replace_source))
+    app.add_handler(CommandHandler("headers", change_source_headers))
+
+    # أوامر الشعار
+    app.add_handler(CommandHandler("setlogo", set_logo_prompt))
+    app.add_handler(CommandHandler("logooff", logo_off))
+    app.add_handler(CommandHandler("logoopacity", logo_opacity))
+    app.add_handler(CommandHandler("logowidth", logo_width))
+    app.add_handler(CommandHandler("logoposition", logo_position))
+
+    # أوامر تحريك الشعار الجديدة
+    app.add_handler(CommandHandler("logox", logo_x_command))
+    app.add_handler(CommandHandler("logoy", logo_y_command))
+    app.add_handler(CommandHandler("logomove", logo_move_command))
+    app.add_handler(CommandHandler("logoreset", logo_reset))
+    app.add_handler(CommandHandler("logoinfo", logo_info))
+
+    app.add_handler(CommandHandler("help", help_command))
+
+    app.add_handler(conv)
+
+    app.add_handler(
+        MessageHandler(
+            filters.PHOTO | filters.Document.IMAGE,
+            live_logo_upload,
+        )
+    )
+
+    async def publish_commands(application):
+        await application.bot.set_my_commands([
+            BotCommand("start", "القائمة الرئيسية"),
+            BotCommand("stream", "إعداد بث"),
+            BotCommand("status", "حالة البث"),
+            BotCommand("switch", "تغيير المصدر"),
+            BotCommand("source", "تغيير رابط المصدر"),
+            BotCommand("headers", "تعديل الهيدرات"),
+            BotCommand("setlogo", "تغيير الشعار"),
+            BotCommand("logooff", "إزالة الشعار"),
+            BotCommand("logoopacity", "شفافية الشعار"),
+            BotCommand("logowidth", "حجم الشعار"),
+            BotCommand("logoposition", "الموضع الأساسي"),
+            BotCommand("logox", "تحريك أفقي"),
+            BotCommand("logoy", "تحريك عمودي"),
+            BotCommand("logomove", "تحريك المحورين"),
+            BotCommand("logoreset", "إعادة موضع الشعار"),
+            BotCommand("logoinfo", "معلومات الشعار"),
+            BotCommand("stop", "إيقاف البث"),
+            BotCommand("help", "المساعدة"),
+            BotCommand("cancel", "إلغاء"),
+        ])
+
+    app.post_init = publish_commands
+
+    logger.info("MOUD streaming bot is running")
+
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES
+    )
+
+
+if __name__ == "__main__":
+    main()
