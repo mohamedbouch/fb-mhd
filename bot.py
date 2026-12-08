@@ -3,11 +3,8 @@ import asyncio
 import logging
 import subprocess
 import tempfile
-import shutil
-import time
+import uuid
 from datetime import datetime
-from pathlib import Path
-from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -22,673 +19,333 @@ from telegram.ext import (
 )
 
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
-# ================== Config ==================
-
-VIDEO_BITRATE = os.getenv("VIDEO_BITRATE", "2500k")
-AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "128k")
-FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
-RETRY_DELAY = max(3, int(os.getenv("RETRY_DELAY", "8")))
-LOGO_WIDTH = max(40, int(os.getenv("LOGO_WIDTH", "150")))
-MAX_SOURCES = max(1, int(os.getenv("MAX_SOURCES", "10")))
-BITRATE_STEP = max(100, int(os.getenv("BITRATE_STEP", "300")))
-MIN_VIDEO_BITRATE = max(500, int(os.getenv("MIN_VIDEO_BITRATE", "800")))
-MAX_BITRATE_RETRIES = max(1, int(os.getenv("MAX_BITRATE_RETRIES", "5")))
-
-ALLOWED_USER_IDS = {
-    int(value.strip())
-    for value in os.getenv("ALLOWED_USER_IDS", "").split(",")
-    if value.strip().isdigit()
-}
-
-# 🔊 فلتر الصوت (نبرة أرق وأعلى)
-VOICE_FILTERS = os.getenv(
-    "VOICE_FILTERS",
-    "asetrate=44100*1.35,"
-    "aresample=44100,"
-    "atempo=0.74,"
-    "highpass=f=180,"
-    "lowpass=f=11000,"
-    "equalizer=f=300:t=q:w=1:g=-5,"
-    "equalizer=f=4000:t=q:w=1:g=4,"
-    "treble=g=5"
-)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("moud_stream_bot")
+logger = logging.getLogger(__name__)
 
-WAIT_STREAM_KEY, WAIT_SOURCES, WAIT_LOGO, WAIT_BLUR, CONFIRM = range(5)
-active_streams: dict[int, dict] = {}
+# حالات المحادثة
+WAIT_STREAM_KEY, WAIT_SOURCE_URL, CONFIRM = range(3)
 
-ALLOWED_SCHEMES = {
-    "http", "https", "rtmp", "rtmps", "rtmpt", "rtmpe",
-    "rtsp", "rtsps", "udp", "srt", "ftp", "mmsh",
-}
-STATIC_FILE_EXTENSIONS = {"mp4", "mkv", "mov", "webm", "avi"}
+# الحد الأقصى للبثوث المتزامنة لكل مستخدم
+MAX_STREAMS_PER_USER = 5
+
+# تخزين بثوث كل مستخدم: { user_id: { stream_id: stream_data } }
+active_streams: dict[int, dict[str, dict]] = {}
 
 
-def is_authorized(user_id: int) -> bool:
-    return not ALLOWED_USER_IDS or user_id in ALLOWED_USER_IDS
-
-async def deny_if_unauthorized(update: Update) -> bool:
-    user = update.effective_user
-    if user and is_authorized(user.id):
-        return False
-    if update.effective_message:
-        await update.effective_message.reply_text(
-            "⛔ هذا البوت غير مفعّل لحسابك. اطلب من المسؤول إضافتك."
-        )
-    return True
-
+# ---------- أدوات مساعدة ----------
 def is_valid_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url.strip())
-        return (
-            parsed.scheme.lower() in ALLOWED_SCHEMES
-            and bool(parsed.netloc)
-            and not any(ch.isspace() for ch in url)
-        )
-    except Exception:
-        return False
+    return url.startswith(("http://", "https://", "rtmp://", "rtsp://"))
+
 
 def detect_format(url: str) -> str:
-    path = urlparse(url).path.lower()
-    suffix = Path(path).suffix.lstrip(".")
-    return suffix.upper() if suffix else "AUTO"
+    url_l = url.lower().split("?")[0]
+    for ext in (".m3u8", ".ts", ".mp4", ".mkv", ".flv", ".mov", ".webm", ".mpd"):
+        if url_l.endswith(ext):
+            return ext[1:].upper()
+    return "AUTO"
 
-def parse_sources(text: str) -> tuple[list[str], list[str]]:
-    candidates = [line.strip() for line in text.splitlines() if line.strip()]
-    valid, invalid = [], []
-    for item in candidates:
-        if is_valid_url(item):
-            if item not in valid:
-                valid.append(item)
-        else:
-            invalid.append(item)
-    return valid[:MAX_SOURCES], invalid
 
-def cleanup_temp_file(path: str | None) -> None:
-    if path:
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.warning("Could not remove temporary file: %s", path)
+def user_streams(user_id: int) -> dict[str, dict]:
+    """يعيد قاموس بثوث المستخدم (وينشئه إن لم يوجد)."""
+    return active_streams.setdefault(user_id, {})
 
-def _parse_kbps(value: str) -> int:
-    value = value.strip().lower()
-    if value.endswith("k"):
-        return int(float(value[:-1]))
-    if value.endswith("m"):
-        return int(float(value[:-1]) * 1000)
-    return int(float(value))
 
-def _format_kbps(kbps: int) -> str:
-    return f"{max(kbps, MIN_VIDEO_BITRATE)}k"
+def running_count(user_id: int) -> int:
+    return sum(1 for s in user_streams(user_id).values() if s.get("running"))
 
-def lower_bitrate(current: str) -> str:
-    return _format_kbps(_parse_kbps(current) - BITRATE_STEP)
 
-def is_bitrate_error(log_path: str) -> bool:
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as file:
-            text = "".join(file.readlines()[-120:]).lower()
-            keywords = (
-                "broken pipe", "connection reset", "network is unreachable",
-                "i/o error", "failed to write", "error writing trailer",
-                "rtmp server", "server error",
-            )
-            return any(keyword in text for keyword in keywords)
-    except Exception:
-        return False
+def short_id(sid: str) -> str:
+    return sid[:8]
 
-# دالة لتوليد فلتر الفيديو بناءً على نسبة الضبابية المختارة (تم جعلها أقوى)
-def get_video_filter(blur_level: str) -> str:
-    base_filter = (
-        "hue=h='sin(n*0.1)*180':s=1.2,"
-        "eq=brightness=0.03:contrast=1.1:saturation=1.15,"
-        "scale=1280:720:force_original_aspect_ratio=decrease,"
-        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-        "drawbox=x=0:y=0:w=iw:h=ih:color=#D2691E@0.12:t=fill,"
-    )
-    
-    if blur_level == "none":
-        blur_filter = ""
-    elif blur_level == "light":
-        blur_filter = "boxblur=2:1,"       # ضبابية خفيفة (ملحوظة)
-    elif blur_level == "medium":
-        blur_filter = "boxblur=5:2,"       # ضبابية متوسطة (واضحة جداً)
-    elif blur_level == "strong":
-        blur_filter = "boxblur=12:3,"      # ضبابية قوية (تغبي الشاشة تماماً)
-    else:
-        blur_filter = ""
 
-    return f"{base_filter}{blur_filter}format=yuv420p"
-
-def build_ffmpeg_command(
-    source: str,
-    target: str,
-    logo_path: str | None,
-    video_bitrate: str | None = None,
-    blur_level: str = "medium",
-) -> list[str]:
-    vbitrate = video_bitrate or VIDEO_BITRATE
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning"]
-
-    if urlparse(source).scheme.lower() in {"http", "https"}:
-        cmd += [
-            "-rw_timeout", "15000000",
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "10",
-            "-extension_picky", "0",
-            "-allowed_extensions", "ALL",
-        ]
-
-    extension = Path(urlparse(source).path).suffix.lower().lstrip(".")
-    if extension in STATIC_FILE_EXTENSIONS:
-        cmd += ["-re"]
-
-    cmd += ["-i", source]
-    
-    v_filter = get_video_filter(blur_level)
-
-    if logo_path:
-        cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
-        cmd += [
-            "-filter_complex",
-            f"[0:v]{v_filter}[bg];"
-            f"[1:v]scale={LOGO_WIDTH}:-1[logo];"
-            f"[bg][logo]overlay=W-w-24:24:format=auto[v]",
-            "-map", "[v]",
-            "-map", "0:a:0?",
-        ]
-    else:
-        cmd += ["-vf", v_filter, "-map", "0:v:0", "-map", "0:a:0?"]
-
-    cmd += [
-        "-c:v", "libx264",
-        "-preset", FFMPEG_PRESET,
-        "-tune", "zerolatency",
-        "-b:v", vbitrate,
-        "-maxrate", vbitrate,
-        "-bufsize", "5000k",
-        "-pix_fmt", "yuv420p",
-        "-g", "50",
-        "-af", VOICE_FILTERS,
-        "-c:a", "aac",
-        "-b:a", AUDIO_BITRATE,
-        "-ar", "44100",
-        "-ac", "2",
-        "-max_muxing_queue_size", "1024",
-        "-f", "flv",
-        target,
-    ]
-    return cmd
-
-def start_ffmpeg(
-    source: str,
-    target: str,
-    logo_path: str | None,
-    log_path: str,
-    video_bitrate: str | None = None,
-    blur_level: str = "medium",
-):
-    cmd = build_ffmpeg_command(source, target, logo_path, video_bitrate, blur_level)
-    with open(log_path, "a", encoding="utf-8", errors="replace") as log_file:
-        log_file.write(
-            f"\n\n===== {datetime.now().isoformat()} | "
-            f"SOURCE: {source} | BITRATE: {video_bitrate or VIDEO_BITRATE} | BLUR: {blur_level} =====\n"
-        )
-        log_file.flush()
-        return subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-
-async def notify(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message: str):
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=message)
-    except Exception:
-        logger.exception("Could not send Telegram notification")
-
+# ---------- /start ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await deny_if_unauthorized(update):
-        return
-    await update.effective_message.reply_text(
-        "🎥 بوت البث المباشر إلى Facebook\n\n"
-        "/stream - إعداد بث جديد\n"
-        "/stop - إيقاف البث\n"
-        "/status - حالة البث\n"
-        "/cancel - إلغاء الإعداد الحالي\n\n"
-        "أرسل عدة روابط احتياطية، رابطاً في كل سطر، ويمكنك إضافة شعار اختياري."
+    text = (
+        "🎥 *بوت البث على فيسبوك*\n\n"
+        f"يمكنك تشغيل حتى *{MAX_STREAMS_PER_USER}* بثوث في نفس الوقت.\n\n"
+        "الأوامر:\n"
+        "/stream — بدء بث جديد\n"
+        "/stop — إيقاف كل البثوث\n"
+        "/stop `<id>` — إيقاف بث محدد\n"
+        "/status — حالة كل بثوثك\n"
+        "/cancel — إلغاء العملية الحالية"
     )
+    await update.message.reply_text(text, parse_mode="Markdown")
 
+
+# ---------- /stream ----------
 async def stream_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await deny_if_unauthorized(update):
-        return ConversationHandler.END
-
     user_id = update.effective_user.id
-    current = active_streams.get(user_id)
-    if current and current.get("running"):
-        await update.effective_message.reply_text(
-            "⚠️ لديك بث نشط أو تتم إعادة محاولته. أرسل /stop أولاً."
+
+    if running_count(user_id) >= MAX_STREAMS_PER_USER:
+        await update.message.reply_text(
+            f"⚠️ لديك {MAX_STREAMS_PER_USER} بثوث نشطة بالفعل (الحد الأقصى).\n"
+            "أرسل /stop `<id>` لإيقاف أحدها أو /stop لإيقاف الكل.",
+            parse_mode="Markdown",
         )
         return ConversationHandler.END
 
-    context.user_data.clear()
-    await update.effective_message.reply_text(
-        "🔑 أرسل مفتاح البث من Facebook Live Producer.\n"
-        "لا تشارك هذا المفتاح مع أي شخص."
+    await update.message.reply_text(
+        "🔑 *الخطوة 1/2:*\nأرسل *مفتاح البث* من فيسبوك (Stream Key).",
+        parse_mode="Markdown",
     )
     return WAIT_STREAM_KEY
 
+
 async def receive_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    key = (update.effective_message.text or "").strip()
-    if len(key) < 6 or any(char.isspace() for char in key):
-        await update.effective_message.reply_text(
-            "❌ المفتاح يبدو غير صالح. أرسله مرة أخرى."
-        )
+    key = update.message.text.strip()
+    if len(key) < 6:
+        await update.message.reply_text("❌ مفتاح غير صالح، حاول مجدداً.")
         return WAIT_STREAM_KEY
 
     context.user_data["stream_key"] = key
-    await update.effective_message.reply_text(
-        "🔗 أرسل روابط المصادر، رابطاً واحداً في كل سطر.\n"
-        f"الحد الأقصى: {MAX_SOURCES} روابط.\n"
-        "إذا تعطل مصدر، سينتقل البوت إلى الرابط التالي."
+    await update.message.reply_text(
+        "🔗 *الخطوة 2/2:*\nأرسل رابط البث المصدر "
+        "(m3u8 / ts / mp4 / rtmp ...)",
+        parse_mode="Markdown",
     )
-    return WAIT_SOURCES
+    return WAIT_SOURCE_URL
 
-async def receive_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    sources, invalid = parse_sources(update.effective_message.text or "")
-    if not sources:
-        await update.effective_message.reply_text(
-            "❌ لم أجد رابطاً صالحاً. أرسل رابطاً يبدأ بـ https:// أو rtmp:// مثلاً."
+
+async def receive_source(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    url = update.message.text.strip()
+    if not is_valid_url(url):
+        await update.message.reply_text(
+            "❌ الرابط غير صالح. يجب أن يبدأ بـ http:// أو https:// أو rtmp://"
         )
-        return WAIT_SOURCES
+        return WAIT_SOURCE_URL
 
-    context.user_data["sources"] = sources
-    invalid_note = f"\nتم تجاهل {len(invalid)} رابط غير صالح." if invalid else ""
-    await update.effective_message.reply_text(
-        f"✅ تم قبول {len(sources)} مصدر.{invalid_note}\n\n"
-        "🖼️ أرسل صورة الشعار JPG/PNG، أو أرسل /skip_logo للمتابعة بدونه."
+    context.user_data["source_url"] = url
+    fmt = detect_format(url)
+    key = context.user_data["stream_key"]
+
+    text = (
+        f"📋 *تأكيد البيانات:*\n\n"
+        f"🔑 المفتاح: `{key[:6]}...{key[-4:]}`\n"
+        f"🔗 المصدر: `{url[:60]}...`\n"
+        f"📦 الصيغة: `{fmt}`\n\n"
+        f"هل تريد بدء البث؟"
     )
-    return WAIT_LOGO
-
-async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    try:
-        if message.photo:
-            telegram_file = await message.photo[-1].get_file()
-            suffix = ".jpg"
-        elif (
-            message.document
-            and (message.document.mime_type or "").lower() in {"image/jpeg", "image/png"}
-        ):
-            telegram_file = await message.document.get_file()
-            suffix = ".png" if message.document.mime_type == "image/png" else ".jpg"
-        else:
-            await message.reply_text("❌ أرسل صورة JPG أو PNG، أو استخدم /skip_logo.")
-            return WAIT_LOGO
-
-        fd, logo_path = tempfile.mkstemp(prefix="moud_logo_", suffix=suffix)
-        os.close(fd)
-        await telegram_file.download_to_drive(custom_path=logo_path)
-        context.user_data["logo_path"] = logo_path
-        await ask_blur_level(message, context)
-        return WAIT_BLUR
-    except Exception:
-        logger.exception("Logo download failed")
-        await message.reply_text(
-            "❌ تعذر تحميل الشعار. حاول مجدداً أو استخدم /skip_logo."
-        )
-        return WAIT_LOGO
-
-async def skip_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["logo_path"] = None
-    await ask_blur_level(update.effective_message, context)
-    return WAIT_BLUR
-
-async def ask_blur_level(message, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("بدون ضبابية (واضح جداً)", callback_data="blur_none")],
-        [InlineKeyboardButton("خفيفة (تغيير بسيط)", callback_data="blur_light")],
-        [InlineKeyboardButton("متوسطة (موصى بها)", callback_data="blur_medium")],
-        [InlineKeyboardButton("قوية (تعتيم خفيف)", callback_data="blur_strong")],
-    ])
-    await message.reply_text(
-        "🌫️ اختر مستوى الضبابية (Soft Glow) الذي تريده للشاشة:",
-        reply_markup=keyboard,
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✅ بدء البث", callback_data="start_stream")],
+            [InlineKeyboardButton("❌ إلغاء", callback_data="cancel")],
+        ]
     )
-
-async def receive_blur_level(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    
-    blur_level = query.data.replace("blur_", "")
-    context.user_data["blur_level"] = blur_level
-    
-    blur_names = {
-        "none": "بدون ضبابية",
-        "light": "خفيفة",
-        "medium": "متوسطة",
-        "strong": "قوية"
-    }
-    
-    await query.edit_message_text(f"✅ تم اختيار: {blur_names.get(blur_level, blur_level)}")
-    await show_confirmation(query.message, context)
+    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=kb)
     return CONFIRM
 
-async def show_confirmation(message, context: ContextTypes.DEFAULT_TYPE):
-    sources = context.user_data["sources"]
-    key = context.user_data["stream_key"]
-    logo = "نعم" if context.user_data.get("logo_path") else "لا"
-    blur_level = context.user_data.get("blur_level", "medium")
-    blur_names = {"none": "بدون", "light": "خفيفة", "medium": "متوسطة", "strong": "قوية"}
-    blur_text = blur_names.get(blur_level, blur_level)
-    
-    source_lines = [
-        f"{index}. {detect_format(source)} — {source[:85]}"
-        for index, source in enumerate(sources, 1)
-    ]
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ تأكيد وبدء البث", callback_data="start_stream")],
-        [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_stream")],
-    ])
-    await message.reply_text(
-        "📋 تأكيد إعداد البث\n\n"
-        f"🔑 المفتاح: {key[:5]}…{key[-4:]}\n"
-        f"📡 عدد المصادر: {len(sources)}\n"
-        f"🖼️ إضافة شعار: {logo}\n"
-        f"🌫️ مستوى الضبابية: {blur_text}\n\n"
-        + "\n".join(source_lines)
-        + "\n\nهل تريد بدء البث؟",
-        reply_markup=keyboard,
-    )
 
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     user_id = query.from_user.id
 
-    if not is_authorized(user_id):
-        await query.edit_message_text("⛔ غير مصرح لك باستخدام هذا البوت.")
+    if query.data == "cancel":
+        await query.edit_message_text("❌ تم الإلغاء.")
         return ConversationHandler.END
 
-    if query.data == "cancel_stream":
-        cleanup_temp_file(context.user_data.get("logo_path"))
-        context.user_data.clear()
-        await query.edit_message_text("❌ تم إلغاء إعداد البث.")
-        return ConversationHandler.END
-
-    if not shutil.which("ffmpeg"):
+    # تحقّق مرة أخرى من الحد الأقصى (احتياط)
+    if running_count(user_id) >= MAX_STREAMS_PER_USER:
         await query.edit_message_text(
-            "❌ FFmpeg غير مثبت. تأكد من إعداد Dockerfile عند النشر."
+            f"⚠️ وصلت للحد الأقصى ({MAX_STREAMS_PER_USER} بثوث)."
         )
-        cleanup_temp_file(context.user_data.get("logo_path"))
         return ConversationHandler.END
 
-    sources = context.user_data["sources"]
+    source = context.user_data["source_url"]
     key = context.user_data["stream_key"]
-    logo_path = context.user_data.get("logo_path")
-    blur_level = context.user_data.get("blur_level", "medium")
-    target = f"rtmps://live-api-s.facebook.com:443/rtmp/{key}"
+    rtmp_target = f"rtmps://live-api-s.facebook.com:443/rtmp/{key}"
 
-    log_fd, log_path = tempfile.mkstemp(prefix="moud_ffmpeg_", suffix=".log")
-    os.close(log_fd)
+    await query.edit_message_text("🚀 جاري بدء البث...")
 
-    data = {
-        "running": True,
-        "stop_event": asyncio.Event(),
-        "proc": None,
-        "started": datetime.now(),
-        "sources": sources,
-        "source_index": 0,
-        "current_source": None,
-        "attempts": 0,
-        "logo_path": logo_path,
-        "target": target,
-        "log": log_path,
-        "chat_id": query.message.chat_id,
-        "video_bitrate": VIDEO_BITRATE,
-        "bitrate_retries": 0,
-        "blur_level": blur_level,
-    }
-    active_streams[user_id] = data
+    # أمر ffmpeg
+    cmd = [
+        "ffmpeg",
+        "-re",
+        "-i", source,
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-tune", "zerolatency",
+        "-b:v", "2500k",
+        "-maxrate", "2500k",
+        "-bufsize", "5000k",
+        "-pix_fmt", "yuv420p",
+        "-g", "50",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-f", "flv",
+        rtmp_target,
+    ]
 
-    await query.edit_message_text(
-        "🚀 بدأت محاولة تشغيل البث.\n"
-        "سأراقب FFmpeg وأبدّل المصدر تلقائياً عند الفشل.\n\n"
-        "استخدم /status لمعرفة الحالة أو /stop للإيقاف."
+    log_file = tempfile.NamedTemporaryFile(
+        mode="w", prefix="ffmpeg_", suffix=".log", delete=False
     )
-
-    data["watch_task"] = asyncio.create_task(
-        _watch_stream(user_id, data, context)
-    )
-    context.user_data.clear()
-    return ConversationHandler.END
-
-async def _watch_stream(user_id: int, data: dict, context: ContextTypes.DEFAULT_TYPE):
-    sources = data["sources"]
-    last_notice = 0.0
 
     try:
-        while not data["stop_event"].is_set():
-            index = data["source_index"] % len(sources)
-            source = sources[index]
-            data["current_source"] = source
-            data["attempts"] += 1
-
-            try:
-                proc = start_ffmpeg(
-                    source,
-                    data["target"],
-                    data["logo_path"],
-                    data["log"],
-                    data["video_bitrate"],
-                    data["blur_level"],
-                )
-                data["proc"] = proc
-                logger.info(
-                    "Started FFmpeg user=%s source=%s attempt=%s bitrate=%s",
-                    user_id, index + 1, data["attempts"], data["video_bitrate"],
-                )
-                return_code = await asyncio.to_thread(proc.wait)
-
-            except FileNotFoundError:
-                await notify(
-                    context, data["chat_id"],
-                    "❌ لم يتم العثور على FFmpeg. تحقق من إعداد Dockerfile."
-                )
-                break
-            except Exception as exc:
-                logger.exception("FFmpeg launch/wait error")
-                return_code = -1
-                await notify(
-                    context, data["chat_id"],
-                    f"⚠️ تعذر تشغيل المصدر رقم {index + 1}: {str(exc)[:180]}"
-                )
-
-            data["proc"] = None
-            if data["stop_event"].is_set():
-                break
-
-            logger.warning("FFmpeg stopped user=%s code=%s", user_id, return_code)
-
-            if return_code != 0 and is_bitrate_error(data["log"]):
-                if data["bitrate_retries"] < MAX_BITRATE_RETRIES:
-                    old_bitrate = data["video_bitrate"]
-                    new_bitrate = lower_bitrate(old_bitrate)
-                    if new_bitrate != old_bitrate:
-                        data["video_bitrate"] = new_bitrate
-                        data["bitrate_retries"] += 1
-                        await notify(
-                            context, data["chat_id"],
-                            f"📉 خفضت معدل الفيديو من {old_bitrate} إلى {new_bitrate} "
-                            f"({data['bitrate_retries']}/{MAX_BITRATE_RETRIES})."
-                        )
-                        await asyncio.sleep(RETRY_DELAY)
-                        continue
-
-            next_index = (index + 1) % len(sources)
-            data["source_index"] = next_index
-
-            if time.monotonic() - last_notice >= 60:
-                await notify(
-                    context, data["chat_id"],
-                    f"⚠️ توقف المصدر الحالي (رمز الخروج: {return_code}). "
-                    f"سأجرب المصدر {next_index + 1}/{len(sources)} بعد {RETRY_DELAY} ثوانٍ."
-                )
-                last_notice = time.monotonic()
-
-            try:
-                await asyncio.wait_for(
-                    data["stop_event"].wait(), timeout=RETRY_DELAY
-                )
-            except asyncio.TimeoutError:
-                pass
-    finally:
-        proc = data.get("proc")
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                await asyncio.to_thread(proc.wait, 8)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        data["proc"] = None
-        data["running"] = False
-        cleanup_temp_file(data.get("logo_path"))
-        logger.info("Stream watcher ended for user %s", user_id)
-
-async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await deny_if_unauthorized(update):
-        return
-
-    user_id = update.effective_user.id
-    data = active_streams.get(user_id)
-    if not data or not data.get("running"):
-        await update.effective_message.reply_text("ℹ️ لا يوجد بث نشط.")
-        return
-
-    data["stop_event"].set()
-    proc = data.get("proc")
-    if proc and proc.poll() is None:
-        try:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 8), timeout=9)
-            except (subprocess.TimeoutExpired, asyncio.TimeoutError):
-                proc.kill()
-        except Exception:
-            logger.exception("Could not stop FFmpeg")
-            try:
-                proc.kill()
-            except Exception:
-                pass
-
-    await update.effective_message.reply_text(
-        "🛑 تم طلب إيقاف البث. لن تتم إعادة تشغيله تلقائياً."
-    )
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await deny_if_unauthorized(update):
-        return
-
-    user_id = update.effective_user.id
-    data = active_streams.get(user_id)
-    if not data or not data.get("running"):
-        await update.effective_message.reply_text("📴 لا يوجد بث نشط حالياً.")
-        return
-
-    elapsed = datetime.now() - data["started"]
-    minutes, seconds = divmod(int(elapsed.total_seconds()), 60)
-    proc = data.get("proc")
-    state = (
-        "🟢 FFmpeg يعمل" if proc and proc.poll() is None
-        else "🟠 انتظار إعادة المحاولة / تبديل المصدر"
-    )
-    source = data.get("current_source") or "لم يبدأ بعد"
-    blur_level = data.get("blur_level", "medium")
-    blur_names = {"none": "بدون", "light": "خفيفة", "medium": "متوسطة", "strong": "قوية"}
-    
-    await update.effective_message.reply_text(
-        "📡 حالة البث\n\n"
-        f"{state}\n"
-        f"⏱ المدة: {minutes}د {seconds}ث\n"
-        f"🔁 المحاولات: {data.get('attempts', 0)}\n"
-        f"📚 المصدر: {data.get('source_index', 0) + 1}/{len(data['sources'])}\n"
-        f"🎚 معدل الفيديو: {data.get('video_bitrate', VIDEO_BITRATE)}\n"
-        f"📉 مرات خفض المعدل: {data.get('bitrate_retries', 0)}/{MAX_BITRATE_RETRIES}\n"
-        f"🌫️ الضبابية: {blur_names.get(blur_level, blur_level)}\n"
-        f"🔗 الرابط: {source[:180]}\n"
-        f"🖼️ الشعار: {'مفعّل' if data.get('logo_path') else 'غير مفعّل'}"
-    )
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await deny_if_unauthorized(update):
+        proc = subprocess.Popen(
+            cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True
+        )
+    except FileNotFoundError:
+        await query.edit_message_text("❌ ffmpeg غير مثبت على السيرفر.")
         return ConversationHandler.END
-    cleanup_temp_file(context.user_data.get("logo_path"))
-    context.user_data.clear()
-    await update.effective_message.reply_text("❌ تم إلغاء الإعداد.")
+
+    # مُعرِّف فريد لكل بث
+    stream_id = uuid.uuid4().hex
+
+    user_streams(user_id)[stream_id] = {
+        "running": True,
+        "proc": proc,
+        "started": datetime.now(),
+        "source": source,
+        "log": log_file.name,
+        "stream_key": key,
+    }
+
+    total = running_count(user_id)
+    await query.edit_message_text(
+        f"✅ *البث بدأ بنجاح!*\n\n"
+        f"🆔 معرّف البث: `{short_id(stream_id)}`\n"
+        f"🕐 وقت البدء: {datetime.now().strftime('%H:%M:%S')}\n"
+        f"📊 البثوث النشطة: {total}/{MAX_STREAMS_PER_USER}\n\n"
+        f"لإيقافه: /stop `{short_id(stream_id)}`",
+        parse_mode="Markdown",
+    )
+
+    # مراقبة العملية في الخلفية
+    asyncio.create_task(_watch_process(user_id, stream_id, proc))
     return ConversationHandler.END
 
+
+async def _watch_process(user_id: int, stream_id: str, proc: subprocess.Popen):
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, proc.wait)
+    data = user_streams(user_id).get(stream_id)
+    if data and data.get("proc") is proc:
+        data["running"] = False
+        logger.info(
+            f"Stream {stream_id} for user {user_id} ended (code={proc.returncode})"
+        )
+
+
+# ---------- /stop ----------
+async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    streams = user_streams(user_id)
+
+    # /stop <id> لإيقاف بث محدد
+    if context.args:
+        wanted = context.args[0].lower()
+        match = None
+        for sid, data in streams.items():
+            if sid.startswith(wanted) or short_id(sid) == wanted:
+                match = sid
+                break
+        if not match:
+            await update.message.reply_text("❌ لم أجد بثاً بهذا المعرّف.")
+            return
+
+        data = streams[match]
+        if not data.get("running"):
+            await update.message.reply_text("ℹ️ هذا البث متوقف بالفعل.")
+            return
+        _kill_proc(data)
+        data["running"] = False
+        await update.message.reply_text(
+            f"🛑 تم إيقاف البث `{short_id(match)}`.",
+            parse_mode="Markdown",
+        )
+        return
+
+    # /stop بدون معرّف => إيقاف الكل
+    running = [(sid, d) for sid, d in streams.items() if d.get("running")]
+    if not running:
+        await update.message.reply_text("ℹ️ لا يوجد بث نشط.")
+        return
+
+    for sid, data in running:
+        _kill_proc(data)
+        data["running"] = False
+
+    await update.message.reply_text(f"🛑 تم إيقاف {len(running)} بث(وث).")
+
+
+def _kill_proc(data: dict):
+    proc: subprocess.Popen = data["proc"]
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception as e:
+        logger.warning(f"kill error: {e}")
+
+
+# ---------- /status ----------
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    streams = user_streams(user_id)
+
+    if not streams or running_count(user_id) == 0:
+        await update.message.reply_text("📴 لا يوجد بث نشط.")
+        return
+
+    lines = [f"📡 *بثوثك النشطة ({running_count(user_id)}/{MAX_STREAMS_PER_USER}):*\n"]
+    for sid, data in streams.items():
+        if not data.get("running"):
+            continue
+        elapsed = datetime.now() - data["started"]
+        mins, secs = divmod(int(elapsed.total_seconds()), 60)
+        lines.append(
+            f"🆔 `{short_id(sid)}` — ⏱ {mins}د {secs}ث\n"
+            f"   🔗 `{data['source'][:50]}`\n"
+        )
+    lines.append("\nلإيقاف بث محدد: /stop `<id>`")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+# ---------- إلغاء ----------
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("❌ تم الإلغاء.")
+    return ConversationHandler.END
+
+
+# ---------- main ----------
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN غير موجود في متغيرات البيئة!")
 
-    if not shutil.which("ffmpeg"):
-        logger.warning("FFmpeg is not installed.")
-
-    if not ALLOWED_USER_IDS:
-        logger.warning(
-            "ALLOWED_USER_IDS is empty: the bot is open to all Telegram users. "
-            "Set this variable before public deployment."
-        )
-
     app = Application.builder().token(BOT_TOKEN).build()
 
-    conversation = ConversationHandler(
+    conv = ConversationHandler(
         entry_points=[CommandHandler("stream", stream_start)],
         states={
             WAIT_STREAM_KEY: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_key)
             ],
-            WAIT_SOURCES: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_sources)
+            WAIT_SOURCE_URL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_source)
             ],
-            WAIT_LOGO: [
-                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_logo),
-                CommandHandler("skip_logo", skip_logo),
-            ],
-            WAIT_BLUR: [
-                CallbackQueryHandler(receive_blur_level, pattern="^blur_")
-            ],
-            CONFIRM: [
-                CallbackQueryHandler(
-                    confirm, pattern="^(start_stream|cancel_stream)$"
-                )
-            ],
+            CONFIRM: [CallbackQueryHandler(confirm)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
-        allow_reentry=True,
+        # كل مستخدم له محادثة مستقلة
+        per_user=True,
+        per_chat=True,
     )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("status", status))
-    app.add_handler(conversation)
+    app.add_handler(conv)
 
-    logger.info("MOUD streaming bot is running")
+    logger.info(f"Bot is running... (max {MAX_STREAMS_PER_USER} streams/user)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
